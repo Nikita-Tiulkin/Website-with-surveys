@@ -1,8 +1,11 @@
+using System.Diagnostics;
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using PollingSystem.Api.Hubs;
 using PollingSystem.Api.Services;
 using PollingSystem.Api.Services.Interfaces;
@@ -10,8 +13,34 @@ using PollingSystem.Data;
 using PollingSystem.Data.Entities;
 using PollingSystem.Data.Repositories;
 using PollingSystem.Messaging;
+using Prometheus;
+using Serilog;
+using Serilog.Context;
+using Serilog.Events;
+using Serilog.Formatting.Json;
+using Serilog.Sinks.Network;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Host.UseSerilog((context, services, loggerConfiguration) =>
+{
+    loggerConfiguration
+        .MinimumLevel.Information()
+        .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+        .Enrich.FromLogContext()
+        .Enrich.WithProperty("Service", "polling-api")
+        .Enrich.WithProperty("Environment", context.HostingEnvironment.EnvironmentName)
+        .WriteTo.Console(new JsonFormatter(renderMessage: true));
+
+    string? logstashHost = context.Configuration["LOGSTASH_HOST"];
+    if (!string.IsNullOrWhiteSpace(logstashHost))
+    {
+        int logstashPort = context.Configuration.GetValue("LOGSTASH_PORT", 5000);
+        string logstashUri = $"tcp://{logstashHost}:{logstashPort}";
+        
+        loggerConfiguration.WriteTo.TCPSink(logstashUri);
+    }
+});
 
 string? connectionString = builder.Configuration["DATABASE_URL"];
 string? jwtKey = builder.Configuration["JWT_SECRET"];
@@ -31,6 +60,19 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddSignalR();
+
+builder.Services.AddOpenTelemetry()
+    .WithTracing(tracing => tracing
+        .SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("polling-api"))
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddSource(MessagingTelemetry.ActivitySourceName)
+        .AddOtlpExporter(options =>
+        {
+            options.Endpoint = new Uri(
+                builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"] ??
+                "http://localhost:4317");
+        }));
 
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(connectionString));
@@ -110,6 +152,27 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+app.Use(async (context, next) =>
+{
+    string? correlationId = context.Request.Headers["X-Correlation-ID"].FirstOrDefault();
+    if (string.IsNullOrWhiteSpace(correlationId) || correlationId.Length > 128)
+    {
+        correlationId = context.TraceIdentifier;
+    }
+
+    context.Response.Headers["X-Correlation-ID"] = correlationId;
+    Activity.Current?.AddBaggage("correlationId", correlationId);
+
+    using (LogContext.PushProperty("CorrelationId", correlationId))
+    using (LogContext.PushProperty("TraceId", Activity.Current?.TraceId.ToString()))
+    using (LogContext.PushProperty("SpanId", Activity.Current?.SpanId.ToString()))
+    {
+        await next();
+    }
+});
+
+app.UseSerilogRequestLogging();
+app.UseHttpMetrics();
 app.UseCors("Frontend");
 app.UseHttpsRedirection();
 app.UseAuthentication();
@@ -117,5 +180,6 @@ app.UseAuthorization();
 
 app.MapControllers();
 app.MapHub<SurveyHub>("/hubs/surveys");
+app.MapMetrics();
 
 app.Run();

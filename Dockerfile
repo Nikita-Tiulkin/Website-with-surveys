@@ -29,4 +29,5 @@ ENTRYPOINT ["dotnet", "PollingSystem.Api.dll"]
 FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS worker
 WORKDIR /app
 COPY --from=build /app/worker .
+EXPOSE 9464
 ENTRYPOINT ["dotnet", "PollingSystem.Worker.dll"]

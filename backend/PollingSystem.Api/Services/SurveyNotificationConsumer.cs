@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
@@ -7,6 +8,8 @@ using PollingSystem.Messaging.Events;
 using PollingSystem.Messaging.Queues;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using PollingSystem.Messaging;
+using Serilog.Context;
 
 namespace PollingSystem.Api.Services;
 
@@ -61,40 +64,66 @@ public sealed class SurveyNotificationConsumer : BackgroundService
                 AsyncEventingBasicConsumer consumer = new(channel);
                 consumer.ReceivedAsync += async (_, args) =>
                 {
-                    try
-                    {
-                        byte[] body = args.Body.ToArray();
-                        SurveyEvent? surveyEvent =
-                            JsonSerializer.Deserialize<SurveyEvent>(body);
+                    using Activity? activity = MessagingTelemetry.StartConsumerActivity(
+                        QueueNames.SurveyNotifications,
+                        args.BasicProperties.Headers);
+                    string correlationId =
+                        MessagingTelemetry.ReadCorrelationId(args.BasicProperties.Headers) ??
+                        activity?.TraceId.ToString() ??
+                        string.Empty;
 
-                        if (surveyEvent is null)
+                    using (LogContext.PushProperty("CorrelationId", correlationId))
+                    using (LogContext.PushProperty("TraceId", activity?.TraceId.ToString()))
+                    using (LogContext.PushProperty("SpanId", activity?.SpanId.ToString()))
+                    {
+                        try
                         {
-                            throw new InvalidOperationException("Получено пустое уведомление.");
-                        }
+                            byte[] body = args.Body.ToArray();
+                            SurveyEvent? surveyEvent =
+                                JsonSerializer.Deserialize<SurveyEvent>(body);
 
-                        await _hub.Clients.All.SendAsync(
-                            "SurveyChanged",
-                            new
+                            if (surveyEvent is null)
                             {
-                                eventId = surveyEvent.EventId,
-                                eventType = surveyEvent.EventType,
-                                surveyId = surveyEvent.SurveyId,
-                                surveyTitle = surveyEvent.SurveyTitle,
-                                userId = surveyEvent.UserId
-                            },
-                            stoppingToken);
+                                throw new InvalidOperationException("Получено пустое уведомление.");
+                            }
 
-                        await channel.BasicAckAsync(
-                            args.DeliveryTag, false, stoppingToken);
-                    }
-                    catch (Exception exception)
-                    {
-                        _logger.LogError(exception, "Не удалось отправить SignalR-уведомление.");
-                        await channel.BasicNackAsync(
-                            args.DeliveryTag,
-                            multiple: false,
-                            requeue: true,
-                            cancellationToken: CancellationToken.None);
+                            activity?.SetTag("survey.id", surveyEvent.SurveyId);
+                            activity?.SetTag("survey.event_type", surveyEvent.EventType);
+
+                            using (Activity? signalRActivity = MessagingTelemetry.ActivitySource.StartActivity(
+                                "signalr send notification",
+                                ActivityKind.Internal))
+                            {
+                                signalRActivity?.SetTag("messaging.system", "signalr");
+                                signalRActivity?.SetTag("messaging.destination.name", "SurveyChanged");
+                                signalRActivity?.SetTag("survey.id", surveyEvent.SurveyId);
+
+                                await _hub.Clients.All.SendAsync(
+                                    "SurveyChanged",
+                                    new
+                                    {
+                                        eventId = surveyEvent.EventId,
+                                        eventType = surveyEvent.EventType,
+                                        surveyId = surveyEvent.SurveyId,
+                                        surveyTitle = surveyEvent.SurveyTitle,
+                                        userId = surveyEvent.UserId
+                                    },
+                                    stoppingToken);
+                            }
+
+                            await channel.BasicAckAsync(
+                                args.DeliveryTag, false, stoppingToken);
+                        }
+                        catch (Exception exception)
+                        {
+                            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+                            _logger.LogError(exception, "Не удалось отправить SignalR-уведомление.");
+                            await channel.BasicNackAsync(
+                                args.DeliveryTag,
+                                multiple: false,
+                                requeue: true,
+                                cancellationToken: CancellationToken.None);
+                        }
                     }
                 };
 

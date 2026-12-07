@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -7,6 +8,7 @@ using PollingSystem.Data.Enums;
 using PollingSystem.Messaging;
 using PollingSystem.Messaging.Events;
 using PollingSystem.Messaging.Queues;
+using Serilog.Context;
 
 namespace PollingSystem.Worker.Services;
 
@@ -35,17 +37,38 @@ public sealed class ExpiredSurveyCloser : BackgroundService
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            try
+            long startedAt = Stopwatch.GetTimestamp();
+
+            using (Activity? activity = MessagingTelemetry.ActivitySource.StartActivity(
+                "worker close expired surveys",
+                ActivityKind.Internal))
             {
-                await CloseExpiredSurveysAsync(stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception exception)
-            {
-                _logger.LogError(exception, "Ошибка при закрытии просроченных опросов.");
+                activity?.SetTag("job.name", "close-expired-surveys");
+
+                try
+                {
+                    using (LogContext.PushProperty(
+                        "CorrelationId", activity?.TraceId.ToString() ?? string.Empty))
+                    using (LogContext.PushProperty("TraceId", activity?.TraceId.ToString()))
+                    using (LogContext.PushProperty("SpanId", activity?.SpanId.ToString()))
+                    {
+                        await CloseExpiredSurveysAsync(stoppingToken);
+                    }
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception exception)
+                {
+                    activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+                    _logger.LogError(exception, "Ошибка при закрытии просроченных опросов.");
+                }
+                finally
+                {
+                    WorkerMetrics.ExpiredSurveyJobDuration.Observe(
+                        Stopwatch.GetElapsedTime(startedAt).TotalSeconds);
+                }
             }
 
             await Task.Delay(CheckInterval, stoppingToken);
@@ -58,6 +81,10 @@ public sealed class ExpiredSurveyCloser : BackgroundService
         AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         DateTime now = DateTime.UtcNow;
         DateTime leaseExpiresAt = now.Add(LeaseDuration);
+
+        int activeSurveys = await db.Surveys
+            .CountAsync(survey => survey.Status == SurveyStatus.Active, cancellationToken);
+        WorkerMetrics.PendingSurveys.Set(activeSurveys);
 
         int leaseAcquired = await db.Database.ExecuteSqlInterpolatedAsync($@"
             INSERT INTO worker_leases (name, owner_id, expires_at)

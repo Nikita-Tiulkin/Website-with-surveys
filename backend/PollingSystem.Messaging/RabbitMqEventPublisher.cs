@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using RabbitMQ.Client;
 using PollingSystem.Messaging.Events;
@@ -58,6 +59,13 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IAsyncDisposable
                 arguments: null,
                 cancellationToken: cancellationToken);
 
+            using Activity? publishActivity = MessagingTelemetry.ActivitySource.StartActivity(
+                $"rabbitmq publish {queueName}",
+                ActivityKind.Producer);
+            publishActivity?.SetTag("messaging.system", "rabbitmq");
+            publishActivity?.SetTag("messaging.destination.name", queueName);
+            publishActivity?.SetTag("messaging.operation.type", "publish");
+
             byte[] body = JsonSerializer.SerializeToUtf8Bytes(surveyEvent);
             BasicProperties properties = new()
             {
@@ -65,6 +73,7 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IAsyncDisposable
                 DeliveryMode = DeliveryModes.Persistent,
                 MessageId = surveyEvent.EventId.ToString()
             };
+            MessagingTelemetry.Inject(properties);
 
             await _channel.BasicPublishAsync(
                 exchange: string.Empty,

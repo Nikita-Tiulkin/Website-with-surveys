@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -11,6 +12,7 @@ using PollingSystem.Messaging.Events;
 using PollingSystem.Messaging.Queues;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Serilog.Context;
 
 namespace PollingSystem.Worker.Services;
 
@@ -65,54 +67,95 @@ public sealed class SurveyEventConsumer : BackgroundService
                 consumer.ReceivedAsync += async (_, args) =>
                 {
                     SurveyEvent? surveyEvent = null;
+                    string eventType = "unknown";
+                    string result = "success";
+                    long startedAt = Stopwatch.GetTimestamp();
 
-                    try
+                    using Activity? activity = MessagingTelemetry.StartConsumerActivity(
+                        QueueNames.SurveyEvents,
+                        args.BasicProperties.Headers);
+                    string correlationId =
+                        MessagingTelemetry.ReadCorrelationId(args.BasicProperties.Headers) ??
+                        activity?.TraceId.ToString() ??
+                        string.Empty;
+
+                    using (LogContext.PushProperty("CorrelationId", correlationId))
+                    using (LogContext.PushProperty("TraceId", activity?.TraceId.ToString()))
+                    using (LogContext.PushProperty("SpanId", activity?.SpanId.ToString()))
                     {
-                        byte[] body = args.Body.ToArray();
-                        surveyEvent = JsonSerializer.Deserialize<SurveyEvent>(body);
-
-                        if (surveyEvent is null || surveyEvent.EventId == Guid.Empty)
+                        try
                         {
-                            throw new InvalidOperationException("Получено некорректное событие.");
-                        }
+                            byte[] body = args.Body.ToArray();
+                            surveyEvent = JsonSerializer.Deserialize<SurveyEvent>(body);
 
-                        await using AsyncServiceScope scope =
-                            _scopeFactory.CreateAsyncScope();
-                        AppDbContext db = scope.ServiceProvider
-                            .GetRequiredService<AppDbContext>();
-
-                        bool alreadyProcessed = await db.ProcessedEvents
-                            .AnyAsync(item => item.EventId == surveyEvent.EventId,
-                                stoppingToken);
-
-                        if (!alreadyProcessed)
-                        {
-                            await _publisher.PublishAsync(
-                                QueueNames.SurveyNotifications,
-                                surveyEvent,
-                                stoppingToken);
-
-                            db.ProcessedEvents.Add(new ProcessedEvent
+                            if (surveyEvent is null || surveyEvent.EventId == Guid.Empty)
                             {
-                                EventId = surveyEvent.EventId,
-                                ProcessedAt = DateTime.UtcNow
-                            });
-                            await db.SaveChangesAsync(stoppingToken);
+                                throw new InvalidOperationException("Получено некорректное событие.");
+                            }
+
+                            eventType = surveyEvent.EventType;
+
+                            using (Activity? dbActivity = MessagingTelemetry.ActivitySource.StartActivity(
+                                "postgres process survey event",
+                                ActivityKind.Client))
+                            {
+                                dbActivity?.SetTag("db.system", "postgresql");
+                                dbActivity?.SetTag("db.namespace", "polling");
+                                dbActivity?.SetTag("db.operation.name", "check_processed_event_and_save");
+
+                                await using AsyncServiceScope scope =
+                                    _scopeFactory.CreateAsyncScope();
+                                AppDbContext db = scope.ServiceProvider
+                                    .GetRequiredService<AppDbContext>();
+
+                                bool alreadyProcessed = await db.ProcessedEvents
+                                    .AnyAsync(item => item.EventId == surveyEvent.EventId,
+                                        stoppingToken);
+
+                                if (alreadyProcessed)
+                                {
+                                    result = "duplicate";
+                                }
+                                else
+                                {
+                                    await _publisher.PublishAsync(
+                                        QueueNames.SurveyNotifications,
+                                        surveyEvent,
+                                        stoppingToken);
+
+                                    db.ProcessedEvents.Add(new ProcessedEvent
+                                    {
+                                        EventId = surveyEvent.EventId,
+                                        ProcessedAt = DateTime.UtcNow
+                                    });
+                                    await db.SaveChangesAsync(stoppingToken);
+                                }
+                            }
+
+                            await channel.BasicAckAsync(args.DeliveryTag, false, stoppingToken);
                         }
+                        catch (Exception exception)
+                        {
+                            result = "error";
+                            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+                            _logger.LogError(exception,
+                                "Не удалось обработать событие {EventId}.",
+                                surveyEvent?.EventId);
 
-                        await channel.BasicAckAsync(args.DeliveryTag, false, stoppingToken);
-                    }
-                    catch (Exception exception)
-                    {
-                        _logger.LogError(exception,
-                            "Не удалось обработать событие {EventId}.",
-                            surveyEvent?.EventId);
-
-                        await channel.BasicNackAsync(
-                            args.DeliveryTag,
-                            multiple: false,
-                            requeue: true,
-                            cancellationToken: CancellationToken.None);
+                            await channel.BasicNackAsync(
+                                args.DeliveryTag,
+                                multiple: false,
+                                requeue: true,
+                                cancellationToken: CancellationToken.None);
+                        }
+                        finally
+                        {
+                            WorkerMetrics.EventsProcessed
+                                .WithLabels(eventType, result)
+                                .Inc();
+                            WorkerMetrics.EventProcessingDuration.Observe(
+                                Stopwatch.GetElapsedTime(startedAt).TotalSeconds);
+                        }
                     }
                 };
 
