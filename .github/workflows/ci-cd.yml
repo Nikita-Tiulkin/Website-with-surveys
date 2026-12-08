@@ -11,11 +11,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: surveys-deploy
+  group: surveys-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  REGISTRY: cr.yandex/crpl7vfi4js9qf4rj9tl
+
 jobs:
-  build-test-deploy:
+  build-test-publish:
     runs-on: ubuntu-latest
 
     steps:
@@ -47,66 +50,52 @@ jobs:
           done
 
       - name: Build API image
-        run: docker build --target api -t polling-api:latest .
+        run: |
+          docker build \
+            --target api \
+            -t polling-api:latest .
 
       - name: Build Worker image
-        run: docker build --target worker -t polling-worker:latest .
-
-      - name: Configure SSH
-        if: github.event_name == 'push'
-        env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
+          docker build \
+            --target worker \
+            -t polling-worker:latest .
 
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-
-      - name: Deploy to Yandex Cloud
-        if: github.event_name == 'push'
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_USER: ${{ secrets.SSH_USER }}
-        shell: bash
+      - name: Build Frontend image
         run: |
-          set -euo pipefail
+          docker build \
+            -f Dockerfile.frontend \
+            -t polling-frontend:latest .
 
-          REMOTE="${SSH_USER}@${SSH_HOST}"
+      - name: Login to Yandex Container Registry
+        if: github.event_name == 'push'
+        uses: yc-actions/yc-cr-login@v3
+        with:
+          yc-sa-json-credentials: ${{ secrets.YC_REGISTRY_KEY }}
 
-          ssh -o BatchMode=yes "$REMOTE" \
-            'mkdir -p ~/surveys && sudo -n docker info >/dev/null'
+      - name: Tag Docker images
+        if: github.event_name == 'push'
+        run: |
+          docker tag polling-api:latest \
+            $REGISTRY/polling-api:latest
 
-          scp docker-compose.yml nginx.conf "$REMOTE:~/surveys/"
-          scp -r frontend "$REMOTE:~/surveys/"
+          docker tag polling-worker:latest \
+            $REGISTRY/polling-worker:latest
 
-          docker save polling-api:latest polling-worker:latest |
-            gzip -1 |
-            ssh "$REMOTE" 'gzip -dc | sudo -n docker load'
+          docker tag polling-frontend:latest \
+            $REGISTRY/polling-frontend:latest
 
-          ssh "$REMOTE" '
-            set -e
-            cd ~/surveys
+      - name: Push API image
+        if: github.event_name == 'push'
+        run: |
+          docker push $REGISTRY/polling-api:latest
 
-            sudo -n docker compose \
-              -f docker-compose.yml \
-              -f compose.prod.yml \
-              config --quiet
+      - name: Push Worker image
+        if: github.event_name == 'push'
+        run: |
+          docker push $REGISTRY/polling-worker:latest
 
-            sudo -n docker compose \
-              -f docker-compose.yml \
-              -f compose.prod.yml \
-              up -d --no-build --pull never \
-              --no-deps --force-recreate \
-              api worker frontend
-
-            sudo -n docker compose \
-              -f docker-compose.yml \
-              -f compose.prod.yml ps
-
-            curl -fsSI http://localhost:8080
-          '
+      - name: Push Frontend image
+        if: github.event_name == 'push'
+        run: |
+          docker push $REGISTRY/polling-frontend:latest
