@@ -1,0 +1,112 @@
+
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: surveys-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run tests
+        shell: bash
+        run: |
+          mapfile -d '' projects < <(
+            find . -type f \( \
+              -iname '*Tests.csproj' -o \
+              -iname '*Test.csproj' \
+            \) -print0
+          )
+
+          if (( ${#projects[@]} == 0 )); then
+            echo "No test projects found"
+            exit 1
+          fi
+
+          for project in "${projects[@]}"; do
+            dotnet test "$project" -c Release
+          done
+
+      - name: Build API image
+        run: docker build --target api -t polling-api:latest .
+
+      - name: Build Worker image
+        run: docker build --target worker -t polling-worker:latest .
+
+      - name: Configure SSH
+        if: github.event_name == 'push'
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy to Yandex Cloud
+        if: github.event_name == 'push'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REMOTE="${SSH_USER}@${SSH_HOST}"
+
+          ssh -o BatchMode=yes "$REMOTE" \
+            'mkdir -p ~/surveys && sudo -n docker info >/dev/null'
+
+          scp docker-compose.yml nginx.conf "$REMOTE:~/surveys/"
+          scp -r frontend "$REMOTE:~/surveys/"
+
+          docker save polling-api:latest polling-worker:latest |
+            gzip -1 |
+            ssh "$REMOTE" 'gzip -dc | sudo -n docker load'
+
+          ssh "$REMOTE" '
+            set -e
+            cd ~/surveys
+
+            sudo -n docker compose \
+              -f docker-compose.yml \
+              -f compose.prod.yml \
+              config --quiet
+
+            sudo -n docker compose \
+              -f docker-compose.yml \
+              -f compose.prod.yml \
+              up -d --no-build --pull never \
+              --no-deps --force-recreate \
+              api worker frontend
+
+            sudo -n docker compose \
+              -f docker-compose.yml \
+              -f compose.prod.yml ps
+
+            curl -fsSI http://localhost:8080
+          '
