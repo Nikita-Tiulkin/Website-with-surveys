@@ -37,7 +37,7 @@ builder.Host.UseSerilog((context, services, loggerConfiguration) =>
     {
         int logstashPort = context.Configuration.GetValue("LOGSTASH_PORT", 5000);
         string logstashUri = $"tcp://{logstashHost}:{logstashPort}";
-        
+
         loggerConfiguration.WriteTo.TCPSink(logstashUri);
     }
 });
@@ -62,17 +62,19 @@ builder.Services.AddSwaggerGen();
 builder.Services.AddSignalR();
 
 builder.Services.AddOpenTelemetry()
-    .WithTracing(tracing => tracing
-        .SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("polling-api"))
-        .AddAspNetCoreInstrumentation()
-        .AddHttpClientInstrumentation()
-        .AddSource(MessagingTelemetry.ActivitySourceName)
-        .AddOtlpExporter(options =>
+    .WithTracing(tracing =>
+    {
+        tracing.SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("polling-api"))
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddSource(MessagingTelemetry.ActivitySourceName);
+
+        string? otlpEndpoint = builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"];
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
         {
-            options.Endpoint = new Uri(
-                builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"] ??
-                "http://localhost:4317");
-        }));
+            tracing.AddOtlpExporter(options => options.Endpoint = new Uri(otlpEndpoint));
+        }
+    });
 
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(connectionString));
@@ -181,5 +183,10 @@ app.UseAuthorization();
 app.MapControllers();
 app.MapHub<SurveyHub>("/hubs/surveys");
 app.MapMetrics();
+app.MapGet("/health/live", () => Results.Ok(new { status = "Healthy" }));
+app.MapGet("/health/ready", async (AppDbContext dbContext, CancellationToken cancellationToken) =>
+    await dbContext.Database.CanConnectAsync(cancellationToken)
+        ? Results.Ok(new { status = "Healthy" })
+        : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 
 app.Run();

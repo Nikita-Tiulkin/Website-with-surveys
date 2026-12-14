@@ -4,3 +4,4 @@
 **/obj/
 .vs/
 .idea/
+.env.k8s
