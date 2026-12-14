@@ -2,6 +2,7 @@ import { api } from './api.js';
 
 const app = document.querySelector('#app');
 const toast = document.querySelector('#toast');
+const closures = document.querySelector('#closures');
 
 let currentUser = null;
 let currentView = 'all';
@@ -9,7 +10,10 @@ let selectedPollId = null;
 let authMode = 'login';
 let toastTimer = null;
 let hubConnection = null;
-let pollListRefreshTimer = null;
+let pollEndTimer = null;
+const upcomingPolls = new Map();
+const notifiedPolls = new Set();
+const pendingClosures = new Map();
 const handledRealtimeEvents = new Set();
 
 function escapeHtml(value = '') {
@@ -101,29 +105,87 @@ function isPollClosed(poll) {
   return Number.isFinite(endsAt) && endsAt <= Date.now();
 }
 
-function clearPollListRefreshTimer() {
-  clearTimeout(pollListRefreshTimer);
-  pollListRefreshTimer = null;
+function closureKey() {
+  return `poll-closures:${currentUser.id}`;
 }
 
-function scheduleNextPollEnd(polls) {
-  clearPollListRefreshTimer();
+function saveClosures() {
+  // Keep the previous deadlines across reloads, including gaps in SignalR delivery.
+  try {
+    sessionStorage.setItem(closureKey(), JSON.stringify({
+      upcoming: [...upcomingPolls],
+      notified: [...notifiedPolls].slice(-1000),
+      pending: [...pendingClosures]
+    }));
+  } catch (error) {
+    console.warn('Не удалось сохранить уведомления в этой вкладке.', error);
+  }
+}
 
-  const now = Date.now();
-  const nextEnd = polls
-    .filter((poll) => poll.status !== 'closed' && poll.endsAt)
-    .map((poll) => new Date(poll.endsAt).getTime())
-    .filter((time) => Number.isFinite(time) && time > now)
-    .sort((a, b) => a - b)[0];
+function restoreClosures() {
+  const saved = JSON.parse(sessionStorage.getItem(closureKey()) || 'null');
+  if (!saved) return;
+  for (const [id, poll] of saved.upcoming) upcomingPolls.set(id, poll);
+  for (const id of saved.notified) notifiedPolls.add(id);
+  for (const [id, title] of saved.pending) pendingClosures.set(id, title);
+  showPendingClosures();
+}
 
-  if (!nextEnd) return;
+function showPendingClosures() {
+  closures.hidden = pendingClosures.size === 0;
+  if (closures.hidden) return;
+  const title = pendingClosures.values().next().value;
+  closures.querySelector('span').textContent = title ? `Опрос «${title}» закрыт.` : 'Опрос закрыт.';
+}
 
-  const delay = Math.min(nextEnd - now + 100, 2147483647);
-  pollListRefreshTimer = setTimeout(() => {
-    if (!selectedPollId && (currentView === 'all' || currentView === 'mine')) {
-      renderCurrentView();
+closures.querySelector('button').addEventListener('click', () => {
+  pendingClosures.delete(pendingClosures.keys().next().value);
+  showPendingClosures();
+  saveClosures();
+});
+
+function notifyPollClosed(id, title) {
+  upcomingPolls.delete(id);
+  if (notifiedPolls.has(id) || pendingClosures.has(id)) return;
+  notifiedPolls.add(id);
+  pendingClosures.set(id, title);
+  showPendingClosures();
+  saveClosures();
+}
+
+function trackPollEnds(polls) {
+  if (!currentUser) return;
+  for (const poll of polls) {
+    if (upcomingPolls.has(poll.id) && isPollClosed(poll)) {
+      notifyPollClosed(poll.id, poll.title);
+      continue;
     }
-  }, delay);
+    if (poll.status !== 'active' || !poll.endsAt || notifiedPolls.has(poll.id)) continue;
+    const end = Date.parse(poll.endsAt);
+    if (end > Date.now()) upcomingPolls.set(poll.id, { end, title: poll.title });
+  }
+  saveClosures();
+  checkPollEnds();
+}
+
+function checkPollEnds() {
+  clearTimeout(pollEndTimer);
+  const now = Date.now();
+  let nextEnd = Infinity;
+  let refresh = false;
+  for (const [id, poll] of upcomingPolls) {
+    if (poll.end > now) {
+      nextEnd = Math.min(nextEnd, poll.end);
+      continue;
+    }
+    notifyPollClosed(id, poll.title);
+    if (selectedPollId === id || (!selectedPollId && currentView !== 'create')) refresh = true;
+  }
+
+  if (Number.isFinite(nextEnd)) {
+    pollEndTimer = setTimeout(checkPollEnds, Math.min(nextEnd - now, 2147483647));
+  }
+  if (refresh) renderCurrentView();
 }
 
 function pollCard(poll) {
@@ -148,7 +210,7 @@ async function renderPollList() {
     ${polls.length ? `<section class="poll-grid">${polls.map(pollCard).join('')}</section>` : ''}
   `);
 
-  scheduleNextPollEnd(polls);
+  trackPollEnds(polls);
 }
 
 function questionEditor(index) {
@@ -259,15 +321,14 @@ async function renderPollDetails(pollId) {
          </form>`
       : `<div class="detail-panel">${questionsHtml}</div>`}
   `);
+  trackPollEnds([poll]);
 }
 
 async function renderCurrentView() {
   try {
     if (selectedPollId) {
-      clearPollListRefreshTimer();
       await renderPollDetails(selectedPollId);
     } else if (currentView === 'create') {
-      clearPollListRefreshTimer();
       renderCreate();
     } else {
       await renderPollList();
@@ -295,6 +356,7 @@ async function connectRealtime() {
     .build();
 
   hubConnection.on('SurveyChanged', async (event) => {
+    if (!currentUser) return;
     if (event.eventId && handledRealtimeEvents.has(event.eventId)) return;
     if (handledRealtimeEvents.size > 1000) handledRealtimeEvents.clear();
     if (event.eventId) handledRealtimeEvents.add(event.eventId);
@@ -307,21 +369,20 @@ async function connectRealtime() {
       (isPollListVisible &&
         (event.eventType === 'SurveyCreated' || event.eventType === 'SurveyClosed'));
 
-    if (shouldRefresh) {
-      await renderCurrentView();
-    }
-
-    if (!isOwnAction) {
+    if (event.eventType === 'SurveyClosed') {
+      notifyPollClosed(event.surveyId, event.surveyTitle);
+    } else if (!isOwnAction) {
       const surveyTitle = event.surveyTitle
         ? ` «${event.surveyTitle}»`
         : '';
       const messages = {
         SurveyCreated: `Появился новый опрос${surveyTitle}.`,
-        VoteSubmitted: `В опросе${surveyTitle} появился новый голос.`,
-        SurveyClosed: `Опрос${surveyTitle} закрыт.`
+        VoteSubmitted: `В опросе${surveyTitle} появился новый голос.`
       };
       showToast(messages[event.eventType] || 'Данные опроса обновлены.');
     }
+
+    if (shouldRefresh) await renderCurrentView();
   });
 
   try {
@@ -388,7 +449,16 @@ app.addEventListener('click', async (event) => {
     } else if (action === 'logout') {
       await disconnectRealtime();
       await api.logout();
+      sessionStorage.removeItem(closureKey());
       currentUser = null;
+      clearTimeout(pollEndTimer);
+      clearTimeout(toastTimer);
+      toast.classList.remove('toast-visible');
+      upcomingPolls.clear();
+      notifiedPolls.clear();
+      pendingClosures.clear();
+      showPendingClosures();
+      handledRealtimeEvents.clear();
       selectedPollId = null;
       authMode = 'login';
       renderAuth();
@@ -452,6 +522,7 @@ app.addEventListener('submit', async (event) => {
 
       currentView = 'all';
       selectedPollId = null;
+      restoreClosures();
       await renderCurrentView();
       await connectRealtime();
       showToast(authMode === 'register' ? 'Аккаунт создан.' : 'Вы вошли в систему.');
@@ -491,15 +562,15 @@ app.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !selectedPollId &&
-      (currentView === 'all' || currentView === 'mine')) {
-    renderCurrentView();
-  }
+  if (document.hidden || !currentUser) return;
+  if (!selectedPollId && currentView !== 'create') renderCurrentView();
+  else checkPollEnds();
 });
 
 async function start() {
   currentUser = await api.getCurrentUser();
   if (currentUser) {
+    restoreClosures();
     await renderCurrentView();
     await connectRealtime();
   } else {
