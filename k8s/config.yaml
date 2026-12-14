@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: polling-config
+data:
+  POSTGRES_DB: polling
+  POSTGRES_USER: polling
+  RABBITMQ_DEFAULT_USER: polling
+  ASPNETCORE_URLS: http://+:8080
+  Jwt__Issuer: PollingSystem
+  Jwt__Audience: PollingSystemClient
+  RabbitMq__Host: rabbitmq
+  RabbitMq__Port: "5672"
+  RabbitMq__UserName: polling

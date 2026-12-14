@@ -1,0 +1,32 @@
+name: Deploy Kubernetes release
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Existing immutable GHCR tag, for example sha-<commit>
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency: polling-minikube
+
+jobs:
+  deploy:
+    # This runner must be installed by the cluster owner and have kubectl
+    # configured for the target cluster. GitHub-hosted runners cannot reach
+    # a developer's local minikube cluster.
+    runs-on: [self-hosted, linux, x64, minikube]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Apply Kubernetes manifests and select release images
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          bash scripts/apply-kubernetes.sh "$IMAGE_TAG" "ghcr.io/${OWNER,,}/"

@@ -29,7 +29,7 @@ builder.Services.AddSerilog((services, loggerConfiguration) =>
     {
         int logstashPort = builder.Configuration.GetValue("LOGSTASH_PORT", 5000);
         string logstashUri = $"tcp://{logstashHost}:{logstashPort}";
-        
+
         loggerConfiguration.WriteTo.TCPSink(logstashUri);
     }
 });
@@ -41,15 +41,17 @@ if (string.IsNullOrWhiteSpace(connectionString))
 }
 
 builder.Services.AddOpenTelemetry()
-    .WithTracing(tracing => tracing
-        .SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("polling-worker"))
-        .AddSource(MessagingTelemetry.ActivitySourceName)
-        .AddOtlpExporter(options =>
+    .WithTracing(tracing =>
+    {
+        tracing.SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("polling-worker"))
+            .AddSource(MessagingTelemetry.ActivitySourceName);
+
+        string? otlpEndpoint = builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"];
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
         {
-            options.Endpoint = new Uri(
-                builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"] ??
-                "http://localhost:4317");
-        }));
+            tracing.AddOtlpExporter(options => options.Endpoint = new Uri(otlpEndpoint));
+        }
+    });
 
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(connectionString));

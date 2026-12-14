@@ -1,5 +1,4 @@
-
-name: CI/CD
+name: CI
 
 on:
   pull_request:
@@ -14,11 +13,8 @@ concurrency:
   group: surveys-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  REGISTRY: cr.yandex/crpl7vfi4js9qf4rj9tl
-
 jobs:
-  build-test-publish:
+  build-test-analyze:
     runs-on: ubuntu-latest
 
     steps:
@@ -29,6 +25,15 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
+
+      - name: Restore solution
+        run: dotnet restore PollingSystem.sln
+
+      - name: Build solution with analyzers
+        run: dotnet build PollingSystem.sln -c Release --no-restore -p:EnableNETAnalyzers=true -p:AnalysisLevel=latest
+
+      - name: Verify C# formatting
+        run: dotnet format whitespace PollingSystem.sln --verify-no-changes --no-restore
 
       - name: Run tests
         shell: bash
@@ -53,49 +58,16 @@ jobs:
         run: |
           docker build \
             --target api \
-            -t polling-api:latest .
+            -t polling-api:ci .
 
       - name: Build Worker image
         run: |
           docker build \
             --target worker \
-            -t polling-worker:latest .
+            -t polling-worker:ci .
 
       - name: Build Frontend image
         run: |
           docker build \
             -f Dockerfile.frontend \
-            -t polling-frontend:latest .
-
-      - name: Login to Yandex Container Registry
-        if: github.event_name == 'push'
-        uses: yc-actions/yc-cr-login@v3
-        with:
-          yc-sa-json-credentials: ${{ secrets.YC_REGISTRY_KEY }}
-
-      - name: Tag Docker images
-        if: github.event_name == 'push'
-        run: |
-          docker tag polling-api:latest \
-            $REGISTRY/polling-api:latest
-
-          docker tag polling-worker:latest \
-            $REGISTRY/polling-worker:latest
-
-          docker tag polling-frontend:latest \
-            $REGISTRY/polling-frontend:latest
-
-      - name: Push API image
-        if: github.event_name == 'push'
-        run: |
-          docker push $REGISTRY/polling-api:latest
-
-      - name: Push Worker image
-        if: github.event_name == 'push'
-        run: |
-          docker push $REGISTRY/polling-worker:latest
-
-      - name: Push Frontend image
-        if: github.event_name == 'push'
-        run: |
-          docker push $REGISTRY/polling-frontend:latest
+            -t polling-frontend:ci .
