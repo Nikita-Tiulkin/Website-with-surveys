@@ -99,6 +99,9 @@ input::placeholder { color: #888; }
 .result-count { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
 
 /* Сообщения */
+.closures:not([hidden]) { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: center; gap: 16px; padding: 10px 16px; background: var(--accent-light); border-bottom: 1px solid var(--accent); color: var(--text); }
+.closures span { overflow-wrap: anywhere; }
+.closures button { flex-shrink: 0; }
 .toast { position: fixed; right: 16px; bottom: 16px; max-width: min(400px, calc(100vw - 32px)); padding: 10px 14px; border: 1px solid var(--border); background: var(--white); opacity: 0; pointer-events: none; }
 .toast-visible { opacity: 1; }
 .toast-error { border-color: #c66; color: #a22; }
